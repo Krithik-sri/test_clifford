@@ -53,11 +53,12 @@ pub fn box_geometry(cam: &Camera, b: [f64; 4]) -> Option<([f64; 2], f64, f64, f6
     // fit_pose is anchored on the box-bottom-centre ray (its hull rendering is self-consistent with it)
     let ft = feet_on_deck(cam, (b[0] + b[2]) / 2.0, b[3])?;
     // head z only: feet and head on one vertical straddling the box centre column (see `person_vertical`)
-    let mut hz = person_vertical(cam, b).map_or(0.0, |(_, z, _)| z);
+    // (no vertical solution → the fitted pose's head, never 0 m, which would read as a person lying down)
+    let hz = person_vertical(cam, b).map(|(_, z, _)| z);
     let fwd = { let r = cam.rotation(); [r[0][2], r[1][2], r[2][2]] };
     if (ft[0] - c[0]) * fwd[0] + (ft[1] - c[1]) * fwd[1] + (ft[2] - c[2]) * fwd[2] <= 0.0 { return None; }
     let pose = fit_pose(cam, b, [ft[0], ft[1]]);
-    if pose.tilt_deg > 1.0 { hz = pose.top_z; }
+    let hz = match hz { Some(z) if pose.tilt_deg <= 1.0 => z, _ => pose.top_z };
     Some((pose.origin, hz, pose.tilt_deg, pose.iou))
 }
 
