@@ -33,5 +33,6 @@ pub const LOST_HOLD: f64 = 20.0; // s view unrecognisable
 pub const SMOOTH_N: usize = 5; // median of last N checks
 pub const REF_CAPTURE_S: f64 = 3.0; // s of frames used to pick static background points
 pub const OK_HOLD: f64 = 2.0; // s aligned before "correct"
+pub const TICK_GAP: f64 = 10.0; // s between checks beyond which pending hold timers restart (= grabber STALL_S)
 
 

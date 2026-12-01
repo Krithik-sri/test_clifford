@@ -84,10 +84,14 @@ pub struct Guard {
     since: Option<(Status, f64)>,
     aligned_since: Option<f64>,
     buf: Vec<Pose>,
+    /// time of the previous `step` (detects clock jumps and gaps)
+    last_t: Option<f64>,
+    /// set by Blocked / ViewLost; cleared only once the guard itself confirms the view again (Ok or Moved)
+    recovering: bool,
 }
 
 impl Default for Guard {
-    fn default() -> Self { Self { status: Status::Ok, since: None, aligned_since: None, buf: Vec::new() } }
+    fn default() -> Self { Self { status: Status::Ok, since: None, aligned_since: None, buf: Vec::new(), last_t: None, recovering: false } }
 }
 
 impl Guard {
@@ -98,6 +102,22 @@ impl Guard {
     /// `step`'s `t`) it first appeared. Callers compute elapsed = now - since_t.
     pub fn pending(&self) -> Option<(Status, f64)> { self.since }
 
+    /// False while the view is blocked or lost, and after that until the guard has confirmed the view again
+    /// (Ok after `OK_HOLD` of strong fixes, or a confirmed Moved). Analytics must not resume before this:
+    /// after Blocked / ViewLost the smoothing buffer is empty, so a single fix proves nothing.
+    pub fn view_confirmed(&self) -> bool { !self.recovering }
+
+    /// The stream delivered no frames for longer than any hold time: the view is lost now, with no further wait.
+    pub fn stream_lost(&mut self, t: f64) -> Status {
+        self.status = Status::ViewLost;
+        self.since = None;
+        self.aligned_since = None;
+        self.buf.clear();
+        self.recovering = true;
+        self.last_t = Some(t);
+        self.status
+    }
+
     /// Per-field median of the last `SMOOTH_N` valid fix poses (None until a fix has arrived).
     pub fn smoothed_pose(&self) -> Option<Pose> {
         if self.buf.is_empty() { return None; }
@@ -106,6 +126,23 @@ impl Guard {
     }
 
     pub fn step(&mut self, t: f64, obs: Observation) -> Status {
+        // a hold time only counts ticks that actually arrived: after a gap (stalled stream) or a clock
+        // that went backwards, pending timers start again instead of firing on stale start times
+        if self.last_t.is_some_and(|l| t < l || t - l > TICK_GAP) {
+            self.since = None;
+            self.aligned_since = None;
+        }
+        self.last_t = Some(t);
+        let s = self.step_inner(t, obs);
+        match s {
+            Status::Blocked | Status::ViewLost => self.recovering = true,
+            Status::Ok | Status::Moved => self.recovering = false,
+            Status::Realigning => {}
+        }
+        s
+    }
+
+    fn step_inner(&mut self, t: f64, obs: Observation) -> Status {
         let obs = match obs { Observation::Fix(p, _) if !finite(&p) => Observation::NoFix, o => o };
         let candidate = match obs {
             Observation::Blocked => Status::Blocked,
@@ -117,7 +154,10 @@ impl Guard {
                 if is_moved(&sp) {
                     Status::Moved
                 } else if inliers < CONFIRM_INLIERS {
-                    return self.status; // weak fix: cannot clear or advance, no timer changes
+                    // weak fix: cannot clear or advance an alarm, and breaks the OK_HOLD run (the view must
+                    // stay correct with CONFIRM_INLIERS for the whole hold); a pending alarm timer is kept
+                    self.aligned_since = None;
+                    return self.status;
                 } else if is_aligned(&sp) {
                     Status::Ok
                 } else {
@@ -274,7 +314,8 @@ mod tests {
         g.step(0.0, Observation::Fix(Pose { dx: f64::NAN, ..HOME }, STRONG));
         assert_eq!(g.pending().map(|p| p.0), Some(Status::ViewLost));
         assert!(g.smoothed_pose().is_none());
-        g.step(LOST_HOLD, Observation::Fix(Pose { angle: f64::INFINITY, ..HOME }, STRONG));
+        // ticks keep arriving (a single 20 s gap would be a stall and restart the timer)
+        run(&mut g, 0.25, LOST_HOLD + 0.25, Observation::Fix(Pose { angle: f64::INFINITY, ..HOME }, STRONG));
         assert_eq!(g.status, Status::ViewLost);
     }
 
@@ -292,5 +333,89 @@ mod tests {
     fn pose_default_scale_one() {
         assert_eq!(Pose::default().scale, 1.0);
         assert!(is_aligned(&Pose::default()));
+    }
+
+    #[test]
+    fn weak_fixes_break_the_ok_hold() {
+        let mut g = Guard::default();
+        let mut t = into_moved(&mut g);
+        for _ in 0..SMOOTH_N { g.step(t, Observation::Fix(HOME, STRONG)); t += 0.05; }
+        assert_eq!(g.status, Status::Realigning);
+        // OK_HOLD of weak fixes, then one strong one: the hold restarts at that strong fix
+        t = run(&mut g, t, t + OK_HOLD + 0.5, Observation::Fix(HOME, CONFIRM_INLIERS - 1));
+        assert_eq!(g.step(t, Observation::Fix(HOME, STRONG)), Status::Realigning);
+        assert_eq!(g.step(t + OK_HOLD, Observation::Fix(HOME, STRONG)), Status::Ok);
+    }
+
+    #[test]
+    fn gap_restarts_pending_timer() {
+        let mut g = Guard::default();
+        g.step(0.0, Observation::Blocked);
+        // the stream stalls longer than TICK_GAP: the next Blocked tick starts the hold again
+        g.step(TICK_GAP + 1.0, Observation::Blocked);
+        assert_eq!(g.status, Status::Ok, "a timer started before a stall must not fire right after it");
+        assert_eq!(g.pending(), Some((Status::Blocked, TICK_GAP + 1.0)));
+        run(&mut g, TICK_GAP + 1.25, TICK_GAP + 1.0 + BLOCKED_HOLD + 0.25, Observation::Blocked);
+        assert_eq!(g.status, Status::Blocked);
+    }
+
+    #[test]
+    fn clock_going_backwards_restarts_timers() {
+        let mut g = Guard::default();
+        g.step(100.0, Observation::Blocked);
+        g.step(50.0, Observation::Blocked);
+        assert_eq!(g.pending(), Some((Status::Blocked, 50.0)));
+        g.step(50.0 + BLOCKED_HOLD - 0.5, Observation::Blocked);
+        assert_eq!(g.status, Status::Ok);
+        g.step(50.0 + BLOCKED_HOLD, Observation::Blocked);
+        assert_eq!(g.status, Status::Blocked);
+    }
+
+    #[test]
+    fn view_not_confirmed_until_guard_clears_after_viewlost() {
+        let mut g = Guard::default();
+        assert!(g.view_confirmed());
+        let mut t = run(&mut g, 0.0, LOST_HOLD + 0.5, Observation::NoFix);
+        assert_eq!(g.status, Status::ViewLost);
+        assert!(!g.view_confirmed());
+        // the first good fix only moves to Realigning: the view is still unconfirmed
+        assert_eq!(g.step(t, Observation::Fix(HOME, STRONG)), Status::Realigning);
+        assert!(!g.view_confirmed());
+        let t_end = t + OK_HOLD + 0.25;
+        t = run(&mut g, t + 0.25, t_end, Observation::Fix(HOME, STRONG));
+        assert_eq!(g.step(t, Observation::Fix(HOME, STRONG)), Status::Ok);
+        assert!(g.view_confirmed());
+    }
+
+    #[test]
+    fn blocked_then_moved_view_is_confirmed_by_moved() {
+        let mut g = Guard::default();
+        let t = run(&mut g, 0.0, BLOCKED_HOLD + 0.5, Observation::Blocked);
+        assert!(!g.view_confirmed());
+        run(&mut g, t, t + MOVED_HOLD + 1.5, Observation::Fix(MOVED, STRONG));
+        assert_eq!(g.status, Status::Moved);
+        assert!(g.view_confirmed(), "a confirmed Moved is a known view (compensation decides from here)");
+    }
+
+    #[test]
+    fn stream_lost_is_immediate_and_needs_ok_hold() {
+        let mut g = Guard::default();
+        for i in 0..SMOOTH_N { g.step(i as f64 * 0.25, Observation::Fix(HOME, STRONG)); }
+        assert_eq!(g.stream_lost(40.0), Status::ViewLost);
+        assert!(!g.view_confirmed());
+        assert!(g.smoothed_pose().is_none());
+        assert_eq!(g.step(41.0, Observation::Fix(HOME, STRONG)), Status::Realigning);
+        assert_eq!(g.step(41.0 + OK_HOLD, Observation::Fix(HOME, STRONG)), Status::Ok);
+        assert!(g.view_confirmed());
+    }
+
+    #[test]
+    fn realigning_can_return_to_moved() {
+        let mut g = Guard::default();
+        let mut t = into_moved(&mut g);
+        t = run(&mut g, t, t + 2.0, Observation::Fix(DEAD, STRONG));
+        assert_eq!(g.status, Status::Realigning);
+        run(&mut g, t, t + MOVED_HOLD + 1.5, Observation::Fix(MOVED, STRONG));
+        assert_eq!(g.status, Status::Moved);
     }
 }

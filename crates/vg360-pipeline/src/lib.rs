@@ -120,6 +120,9 @@ pub struct FrameResult {
     /// auto-height still collecting boxes: people are tracked but no rule is evaluated. After a failed
     /// estimate this is false but rules stay off (see `auto_height.state == "failed"`).
     pub calibrating: bool,
+    /// why no rule was evaluated on this frame (None: the rules ran). Covers every reason: analytics
+    /// suspended, analytics paused, mount height still being estimated or not known.
+    pub rules_off: Option<String>,
     /// live-view JPEG (see `WorkerCfg::snapshot_every`)
     #[serde(skip)]
     pub jpeg: Option<Vec<u8>>,
@@ -504,13 +507,25 @@ impl CameraWorker {
 
     pub fn mode(&self) -> Mode { self.mode }
 
+    /// The stream delivered no frame for longer than every hold time: the view is lost now, analytics stop,
+    /// and they resume only after the guard confirms the view again. Recorded as a guard change.
+    pub fn stream_stalled(&mut self, t: f64) {
+        self.guard.stream_lost(t);
+        self.suspended = Some("stream stalled");
+        self.mode = Mode::Paused;
+        self.record_guard(t);
+    }
+
     /// One guard measurement: status, analytics suspension, mode and compensation matrix.
     fn guard_tick(&mut self, frame: &Bgr, t: f64) {
         let m = self.aligner.measure(frame);
         let obs = if m.blocked { Observation::Blocked } else if m.ok { Observation::Fix(m.pose, m.inliers) } else { Observation::NoFix };
         self.guard.step(t, obs);
-        // the first bad tick stops analytics at once; the alarm status follows the hold times
-        self.suspended = if m.blocked { Some("lens blocked") } else if !m.ok { Some("view not recognised") } else { None };
+        // the first bad tick stops analytics at once; the alarm status follows the hold times. After
+        // Blocked / ViewLost they resume only once the guard has confirmed the view (OK_HOLD of strong
+        // fixes, or a confirmed Moved), never on the first good fix.
+        self.suspended = if m.blocked { Some("lens blocked") } else if !m.ok { Some("view not recognised") }
+            else if !self.guard.view_confirmed() { Some("view not yet confirmed") } else { None };
         if m.ok {
             let sp = self.guard.smoothed_pose().unwrap_or(m.pose);
             let l = self.cfg.limits;
@@ -599,7 +614,7 @@ impl CameraWorker {
                                     guard_pending: self.guard.pending().map(|(s, since)| (format!("{s:?}"), (t - since).max(0.0))),
                                     analytics_suspended: self.suspended.map(String::from), frame_age_s: None, auto_height: None,
                                     ref_box, boxes: vec![], recs: vec![], helmet: vec![], alerts: vec![], ms: 0.0,
-                                    height_m: self.scene.cam.height_m, calibrating: ah_active && self.ah_state == AhState::Estimating, jpeg: None };
+                                    height_m: self.scene.cam.height_m, calibrating: ah_active && self.ah_state == AhState::Estimating, rules_off: None, jpeg: None };
         let mut skip_rules = ah_active && self.ah_state != AhState::Set;
         if self.suspended.is_none() && self.mode != Mode::Paused {
             let gray = frame.to_gray();
@@ -664,6 +679,10 @@ impl CameraWorker {
             res.recs = recs;
             res.helmet = helmet;
         }
+        res.rules_off = if let Some(why) = self.suspended { Some(format!("analytics suspended: {why}")) }
+            else if self.mode == Mode::Paused { Some("analytics paused".into()) }
+            else if skip_rules { Some(if self.ah_state == AhState::Failed { "mount height not known" } else { "estimating mount height" }.into()) }
+            else { None };
         if ah_active {
             res.auto_height = Some(AutoHeight { state: match self.ah_state { AhState::Estimating => "estimating", AhState::Set => "set", AhState::Failed => "failed" },
                                                 value: self.ah_value, samples: self.ah_samples() });
@@ -713,7 +732,10 @@ pub fn drive(w: &mut CameraWorker, next: &mut dyn FnMut() -> Src, now: &mut dyn 
     loop {
         match next() {
             Src::End => return,
-            Src::Stall => { if tx.send(Err("stream stalled: no frames for 30 s".into())).is_err() { return; } }
+            Src::Stall => {
+                w.stream_stalled(now());
+                if tx.send(Err("stream stalled: no frames for 30 s".into())).is_err() { return; }
+            }
             Src::Frame(f, age) => {
                 let t = now();
                 match w.process(&f, t, dt, &signals(t)) {
