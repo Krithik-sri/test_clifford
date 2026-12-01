@@ -106,6 +106,8 @@ tilt, field of view and resolution.
 3. Restart the console. A worker starts for every twin camera that has a URL. It uses that camera's
    calibration and only the twin zones the camera watches.
 
+   Once the URLs are set, later twin changes need no restart: **Apply to site** stops every twin camera's worker and starts it again with the new calibration and zones (`DEMO` and `LIVE` are not touched), and open `/live` pages reload. Stored reference views are kept, so a camera knocked meanwhile still shows CAMERA MOVED. The `calibration-set` evidence events are written after the restart, so they describe the calibration in use.
+
 ![Site twin: Rig Twin editor with cameras, coverage and Apply to site](images/twin.jpg)
 *Site twin: the Rig Twin editor. Cameras with their coverage, components and zones on the deck plan, expected alerts per week, and **Apply to site**.*
 

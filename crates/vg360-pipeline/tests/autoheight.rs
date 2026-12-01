@@ -27,8 +27,16 @@ fn wrong_mount_height_is_fixed_from_standing_workers_before_rules_run() {
     let mut ah = None;
     for i in 0..16 {
         let r = w.process(&frame(i), i as f64 / 10.0, 0.1, &Signals::default()).unwrap();
-        if r.calibrating { assert!(r.alerts.is_empty(), "no rule may run while calibrating"); }
-        else if done_at.is_none() { done_at = Some((i, r.height_m)); ah = r.auto_height.clone(); }
+        if r.calibrating {
+            assert!(r.alerts.is_empty(), "no rule may run while calibrating");
+            assert_eq!(r.rules_off.as_deref(), Some("estimating mount height"), "frame {i}");
+        } else if done_at.is_none() {
+            done_at = Some((i, r.height_m)); ah = r.auto_height.clone();
+            // the frame that sets the height still runs no rule (its records used the old height)
+            assert!(r.rules_off.is_some(), "frame {i}");
+        } else {
+            assert_eq!(r.rules_off, None, "rules run once the height is set (frame {i})");
+        }
     }
     let (i, h) = done_at.expect("height estimated within the clip");
     eprintln!("mount height 6.0 m → {h:.2} m (rendered from 10 m, workers 1.75 m tall) after frame {i}");

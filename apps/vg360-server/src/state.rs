@@ -135,11 +135,22 @@ fn now_rfc3339() -> String {
 }
 
 impl Site {
-    /// Apply a twin from the Rig Twin editor: validate, persist, and record each camera model as evidence.
+    /// Apply a twin from the Rig Twin editor: validate, persist, restart the twin cameras' workers with the
+    /// new calibration and zones, and record each camera model as evidence (after the restart, so the
+    /// evidence describes the calibration actually in use).
     pub fn apply_twin(&self, json: Value) -> Result<Value, String> {
         let t = TwinState::from_json(json, now_rfc3339(), "applied from /twin".into())?;
-        std::fs::create_dir_all(&self.state_dir).map_err(|e| e.to_string())?;
-        std::fs::write(self.state_dir.join("twin.json"), serde_json::to_string_pretty(&t.json).unwrap()).map_err(|e| e.to_string())?;
+        let restarted = {
+            // one apply at a time: the file, the in-memory twin and the workers always agree
+            let mut cur = self.twin.write().unwrap();
+            std::fs::create_dir_all(&self.state_dir).map_err(|e| e.to_string())?;
+            // write-then-rename, so a crash never leaves a half-written twin.json
+            let (tmp, dst) = (self.state_dir.join("twin.json.tmp"), self.state_dir.join("twin.json"));
+            std::fs::write(&tmp, serde_json::to_string_pretty(&t.json).unwrap()).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, &dst).map_err(|e| e.to_string())?;
+            *cur = Some(t.clone());
+            self.live.reload_twin(&t)
+        };
         let mut evidence = 0;
         if let Some(v) = &self.vesdb {
             for c in &t.cameras {
@@ -148,10 +159,8 @@ impl Site {
                 if v.camera_event(&c.id, "calibration-set", data).is_ok() { evidence += 1; }
             }
         }
-        let out = serde_json::json!({ "ok": true, "cameras": t.cameras.len(), "zones": t.zones, "rules_on": t.rules_on, "evidence_events": evidence,
-            "applied_at": t.applied_at });
-        *self.twin.write().unwrap() = Some(t);
-        Ok(out)
+        Ok(serde_json::json!({ "ok": true, "cameras": t.cameras.len(), "zones": t.zones, "rules_on": t.rules_on, "evidence_events": evidence,
+            "applied_at": t.applied_at, "restarted": restarted }))
     }
 }
 

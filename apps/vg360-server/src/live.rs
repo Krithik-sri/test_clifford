@@ -13,6 +13,7 @@
 //! snapshots are kept under `state/evidence/<incident>.jpg` next to their vesdb incident.
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
@@ -45,17 +46,42 @@ pub struct CamLive {
     /// last (status, mode, warning level, warning text) broadcast as a `guard` event
     guard_key: Option<(String, String, String, String)>,
     started: Instant,
+    /// the worker thread that owns this entry; a thread whose generation is no longer here stops
+    generation: u64,
+    /// started from the Rig Twin (restarted when a new twin is applied)
+    from_twin: bool,
 }
+
+/// What every worker of this server is built from, kept so that applying a twin can start new workers.
+struct Ctx { root: String, deployed_json: String, validation: Option<Value>, state_dir: PathBuf, tiles: usize, fps: f64 }
+
+static NEXT_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub struct Live {
     pub cams: RwLock<BTreeMap<String, CamLive>>,
     pub alerts: RwLock<VecDeque<Value>>,
     pub signals: Arc<RwLock<Signals>>,
     pub tx: broadcast::Sender<(String, String)>,
+    ctx: Ctx,
 }
 
 impl Live {
     pub fn is_running(&self) -> bool { !self.cams.read().unwrap().is_empty() }
+
+    /// A new Rig Twin was applied: stop every twin camera's worker and start new ones with the new
+    /// calibration and zones (cameras still need their `VG360_CAM_<ID>_URL`). The stored reference views
+    /// are kept, so a camera knocked meanwhile still reports Moved. DEMO / LIVE are not touched.
+    /// Returns the ids of the twin cameras now running (or listed with a configuration error).
+    pub fn reload_twin(self: &Arc<Self>, twin: &crate::state::TwinState) -> Vec<String> {
+        let new: Vec<Spec> = specs(&self.ctx.root, Some(twin)).into_iter().filter(|s| s.from_twin).collect();
+        // removing the entries stops the old threads (generation check); dropping their result
+        // channel then stops their pipeline thread and its ffmpeg
+        self.cams.write().unwrap().retain(|_, c| !c.from_twin);
+        let ids: Vec<String> = new.iter().map(|s| s.id.clone()).collect();
+        for s in new { spawn_worker(self, s); }
+        let _ = self.tx.send(("cameras-changed".into(), json!({ "cameras": ids }).to_string()));
+        ids
+    }
     pub fn snapshot(&self) -> Value {
         let cams = self.cams.read().unwrap();
         json!({
@@ -81,7 +107,7 @@ impl Live {
 }
 
 /// a frame older than this (s) at the console means the stream has stalled
-const STALE_S: f64 = 5.0;
+pub const STALE_S: f64 = 5.0;
 
 fn stall_warning(stale_s: f64) -> (&'static str, String) {
     ("alarm", format!("Stream stalled — no frame for {stale_s:.0} s; analytics are not running"))
@@ -139,7 +165,7 @@ pub fn summarise(r: &FrameResult) -> Value {
             "status_label": r.status.label(), "guidance": guide,
             "pending": r.guard_pending.as_ref().map(|(s, e)| json!({ "status": s, "elapsed_s": e })),
             "analytics_suspended": r.analytics_suspended, "ref_points": r.ref_points, "smoothed_pose": r.smoothed_pose,
-            "frame_age_s": r.frame_age_s,
+            "frame_age_s": r.frame_age_s, "rules_off": r.rules_off,
             "auto_height": ah.map(|a| json!({ "state": a.state, "value": a.value, "samples": a.samples })),
             "warning": { "level": level, "text": text } })
 }
@@ -161,7 +187,7 @@ fn guard_event(cam: &str, sum: &Value, prev: &mut Option<(String, String, String
 }
 
 struct Spec { id: String, label: String, url: String, camera: Camera, size: (usize, usize), zones: Vec<Zone>, site: SiteMap,
-              lens: Option<LensSpec>, auto_height: bool,
+              lens: Option<LensSpec>, auto_height: bool, from_twin: bool,
               /// configuration error: the camera is listed with this error and no worker is started
               config_error: Option<String> }
 
@@ -195,7 +221,7 @@ fn specs(root: &str, twin: Option<&crate::state::TwinState>) -> Vec<Spec> {
             let env = |k: &str| std::env::var(format!("VG360_CAM_{}_{k}", c.id.replace('-', "_"))).is_ok_and(|v| v == "1");
             v.push(Spec { id: c.id.clone(), label: format!("{} (Rig Twin{})", c.id, if c.lens.is_some() { ", fisheye" } else { "" }), url,
                           camera: c.camera.clone(), size: (c.width as usize, c.height as usize), zones: z, site, lens: c.lens.clone(),
-                          auto_height: env("AUTO_HEIGHT"), config_error: None });
+                          auto_height: env("AUTO_HEIGHT"), from_twin: true, config_error: None });
         }
     }
     if let Ok(url) = std::env::var("RTSP_FEED") {
@@ -212,7 +238,7 @@ fn specs(root: &str, twin: Option<&crate::state::TwinState>) -> Vec<Spec> {
                                   height_m: height.unwrap_or(6.0), pitch_deg: pitch, yaw_deg: 0.0, roll_deg: 0.0, x0: 0.0, y0: 0.0 };
             Ok(Spec { id: "LIVE".into(), label: "Live RTSP camera (generic pinhole, no zones)".into(), url, camera, size: (w, h),
                       zones: vec![], site: SiteMap { zones: vec![], load_zone: None, walkway: Some("Deck".into()), near_default_m: 3.0 },
-                      lens: None, auto_height: height.is_none(), config_error: None })
+                      lens: None, auto_height: height.is_none(), from_twin: false, config_error: None })
         })();
         match live {
             Ok(spec) => v.push(spec),
@@ -221,7 +247,7 @@ fn specs(root: &str, twin: Option<&crate::state::TwinState>) -> Vec<Spec> {
                 v.push(Spec { id: "LIVE".into(), label: "Live RTSP camera (not started: bad configuration)".into(), url: url2,
                               camera: Camera { f_px: 1000.0, cx: 640.0, cy: 360.0, height_m: 6.0, pitch_deg: 25.0, yaw_deg: 0.0, roll_deg: 0.0, x0: 0.0, y0: 0.0 },
                               size: (1280, 720), zones: vec![], site: SiteMap { zones: vec![], load_zone: None, walkway: Some("Deck".into()), near_default_m: 3.0 },
-                              lens: None, auto_height: false, config_error: Some(format!("configuration: {e}")) });
+                              lens: None, auto_height: false, from_twin: false, config_error: Some(format!("configuration: {e}")) });
             }
         }
     } else if std::env::var("VG360_DEMO").is_ok_and(|d| d == "1") {
@@ -229,12 +255,12 @@ fn specs(root: &str, twin: Option<&crate::state::TwinState>) -> Vec<Spec> {
         // the simulated clip's own camera: 10 m mast, 25° down, 70° HFOV, 1280×720
         let camera = Camera { f_px: 640.0 / 35f64.to_radians().tan(), cx: 640.0, cy: 360.0, height_m: 10.0, pitch_deg: 25.0, yaw_deg: 0.0, roll_deg: 0.0, x0: 0.0, y0: 0.0 };
         v.push(Spec { id: "DEMO".into(), label: "Rig demo clip (simulated render, replayed as a camera)".into(), url, camera: camera.clone(),
-                      size: (1280, 720), zones: default_zones(), site: SiteMap::rig_default(), lens: None, auto_height: false, config_error: None });
+                      size: (1280, 720), zones: default_zones(), site: SiteMap::rig_default(), lens: None, auto_height: false, from_twin: false, config_error: None });
         if std::env::var("VG360_DEMO_FISHEYE").is_ok_and(|d| d == "1") {
             // the same clip resampled into a 185° fisheye on the same mast (examples/fisheye_clip.rs)
             v.push(Spec { id: "DEMO-FE".into(), label: "Rig demo clip as a 185° fisheye (3 virtual views)".into(),
                           url: format!("{root}/../../testdata/clip/clip_fisheye.mp4"), camera, size: (2880, 2880), zones: default_zones(),
-                          site: SiteMap::rig_default(), auto_height: false, config_error: None,
+                          site: SiteMap::rig_default(), auto_height: false, from_twin: false, config_error: None,
                           lens: Some(LensSpec { fx: 892.0, fy: 892.0, cx: 1440.0, cy: 1440.0, k: [0.02, -0.01, 0.002, -0.0005],
                                                 views: Some(vec![[-30.0, 25.0], [0.0, 25.0], [30.0, 25.0]]) }) });
         }
@@ -283,10 +309,11 @@ fn load_detector(root: &str) -> Result<(Yolox, Option<Ppe>, Provenance), String>
 /// Start a worker for every configured stream. Returns immediately; workers run on their own threads.
 pub fn start(root: &str, deployed_json: &str, validation: Option<&Value>, twin: Option<&crate::state::TwinState>, state_dir: PathBuf) -> Arc<Live> {
     let (tx, _) = broadcast::channel(256);
-    let live = Arc::new(Live { cams: RwLock::new(BTreeMap::new()), alerts: RwLock::new(VecDeque::new()),
-                               signals: Arc::new(RwLock::new(Signals::default())), tx });
     let tiles: usize = std::env::var("VG360_TILES").ok().and_then(|t| t.parse().ok()).unwrap_or(1);
     let fps: f64 = std::env::var("VG360_FPS").ok().and_then(|t| t.parse().ok()).unwrap_or(10.0);
+    let ctx = Ctx { root: root.to_string(), deployed_json: deployed_json.to_string(), validation: validation.cloned(), state_dir, tiles, fps };
+    let live = Arc::new(Live { cams: RwLock::new(BTreeMap::new()), alerts: RwLock::new(VecDeque::new()),
+                               signals: Arc::new(RwLock::new(Signals::default())), tx, ctx });
     let specs = specs(root, twin);
     if !specs.is_empty() {
         // record which models this site runs, with the notebook's model card (MCC, data, SAM settings)
@@ -297,69 +324,80 @@ pub fn start(root: &str, deployed_json: &str, validation: Option<&Value>, twin: 
             let _ = v.model_deployed("yolox_nano_ft", card.sha256(), json!({ "card": card.json }));
         }
     }
-    for s in specs {
-        live.cams.write().unwrap().insert(s.id.clone(), CamLive { label: s.label.clone(), source: if s.url.starts_with("rtsp") { "rtsp".into() } else { "file".into() },
-            summary: None, jpeg: None, frames: 0, fps: 0.0, error: s.config_error.clone(), size: s.size, fisheye: s.lens.is_some(), last_push: None, last_frame_at: None, guard_key: None, started: Instant::now() });
-        if s.config_error.is_some() { continue; }
-        let (live2, root2, cfg_json, val, sd) = (live.clone(), root.to_string(), deployed_json.to_string(), validation.cloned(), state_dir.clone());
-        std::thread::spawn(move || {
-            let fail = |e: String| {
-                eprintln!("camera {}: {e}", s.id);
-                if let Some(c) = live2.cams.write().unwrap().get_mut(&s.id) { c.error = Some(e.clone()); }
-                let _ = live2.tx.send(("camera-error".into(), json!({ "camera": s.id, "error": e }).to_string()));
-            };
-            let (det, ppe, mut prov) = match load_detector(&root2) { Ok(x) => x, Err(e) => return fail(e) };
-            let dep = match Deployed::load(&cfg_json) { Ok(d) => d, Err(e) => return fail(e) };
-            prov.calibration_sha256 = vg360_evidence::sha256_hex(serde_json::to_string(&s.camera).unwrap_or_default().as_bytes());
-            let rules = Arc::new(RuleSet::new(dep, s.site, val.as_ref()));
-            let mut w = CameraWorker::new(&s.id, det, ppe, Scene::new(s.camera.clone(), s.zones), rules,
-                                          WorkerCfg { tiles, snapshot_every: 2, auto_height_boxes: if s.auto_height { 12 } else { 0 }, reference_dir: Some(sd.join("reference")), ..Default::default() });
-            if let Some(l) = &s.lens {
-                let fc = vg360_infer::fisheye::FisheyeCam::from_pose(vg360_vision::lens::Fisheye { fx: l.fx, fy: l.fy, cx: l.cx, cy: l.cy, k: l.k }, &s.camera);
-                let views = l.views.as_ref().map(|v| v.iter().map(|p| (p[0], p[1])).collect());
-                w = w.with_fisheye(vg360_pipeline::FisheyeRig::new(fc, s.camera.yaw_deg, s.camera.pitch_deg, views, (960, 540)));
-            }
-            if let Some(v) = Vesdb::from_env() { w = w.with_evidence(Arc::new(v), prov); }
-            let sig = live2.signals.clone();
-            let rereference = std::env::var(format!("VG360_CAM_{}_REREFERENCE", s.id.replace('-', "_"))).is_ok_and(|v| v == "1");
-            let policy = RefPolicy { capture_s: REF_CAPTURE_S, dir: Some(sd.join("reference")), rereference, ..Default::default() };
-            let rx = vg360_pipeline::spawn_stream_ref(w, s.url, s.size.0, s.size.1, fps, policy, move |_| sig.read().unwrap().clone());
-            for r in rx {
-                let r = match r {
-                    Ok(r) => r,
-                    // non-fatal (stalled stream, unusable reference): show it and keep going
-                    Err(e) => { fail(e); continue; }
-                };
-                for a in &r.alerts {
-                    if let (Some(id), Some(jpg)) = (&a.incident, &a.snapshot) {
-                        let dir = sd.join("evidence");
-                        let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(format!("{id}.jpg")), jpg));
-                    }
-                    let j = alert_json(&r, a);
-                    { let mut al = live2.alerts.write().unwrap(); al.push_front(j.clone()); al.truncate(200); }
-                    let _ = live2.tx.send(("alert".into(), j.to_string()));
-                }
-                let push = {
-                    let mut cams = live2.cams.write().unwrap();
-                    let Some(c) = cams.get_mut(&s.id) else { return };
-                    c.frames += 1;
-                    c.fps = c.frames as f64 / c.started.elapsed().as_secs_f64().max(1e-3);
-                    c.last_frame_at = Some(Instant::now());
-                    let recovered = c.error.take().is_some();
-                    let sum = summarise(&r);
-                    if let Some(g) = guard_event(&s.id, &sum, &mut c.guard_key) { let _ = live2.tx.send(("guard".into(), g.to_string())); }
-                    if recovered { let _ = live2.tx.send(("camera-ok".into(), json!({ "camera": s.id }).to_string())); }
-                    c.summary = Some(sum);
-                    if let Some(j) = r.jpeg.clone() { c.jpeg = Some(Arc::new(j)); }
-                    let due = c.last_push.is_none_or(|t| t.elapsed().as_millis() >= 250);
-                    if due { c.last_push = Some(Instant::now()); }
-                    due.then(|| json!({ "camera": s.id, "fps": c.fps, "frames": c.frames, "error": c.error, "latest": c.summary }).to_string())
-                };
-                if let Some(p) = push { let _ = live2.tx.send(("frame".into(), p)); }
-            }
-        });
-    }
+    for s in specs { spawn_worker(&live, s); }
     live
+}
+
+/// Register camera `s` under a new generation and start its worker thread.
+fn spawn_worker(live: &Arc<Live>, s: Spec) {
+    let generation = NEXT_GEN.fetch_add(1, Ordering::Relaxed);
+    live.cams.write().unwrap().insert(s.id.clone(), CamLive { label: s.label.clone(), source: if s.url.starts_with("rtsp") { "rtsp".into() } else { "file".into() },
+        summary: None, jpeg: None, frames: 0, fps: 0.0, error: s.config_error.clone(), size: s.size, fisheye: s.lens.is_some(), last_push: None, last_frame_at: None,
+        guard_key: None, started: Instant::now(), generation, from_twin: s.from_twin });
+    if s.config_error.is_some() { return; }
+    let c = &live.ctx;
+    let (live2, root2, cfg_json, val, sd, tiles, fps) = (live.clone(), c.root.clone(), c.deployed_json.clone(), c.validation.clone(), c.state_dir.clone(), c.tiles, c.fps);
+    std::thread::spawn(move || {
+        // this thread owns the camera entry only while its generation is the one stored there
+        let current = || live2.cams.read().unwrap().get(&s.id).is_some_and(|c| c.generation == generation);
+        let fail = |e: String| {
+            if !current() { return; }
+            eprintln!("camera {}: {e}", s.id);
+            if let Some(c) = live2.cams.write().unwrap().get_mut(&s.id) { c.error = Some(e.clone()); }
+            let _ = live2.tx.send(("camera-error".into(), json!({ "camera": s.id, "error": e }).to_string()));
+        };
+        let (det, ppe, mut prov) = match load_detector(&root2) { Ok(x) => x, Err(e) => return fail(e) };
+        if !current() { return; }
+        let dep = match Deployed::load(&cfg_json) { Ok(d) => d, Err(e) => return fail(e) };
+        prov.calibration_sha256 = vg360_evidence::sha256_hex(serde_json::to_string(&s.camera).unwrap_or_default().as_bytes());
+        let rules = Arc::new(RuleSet::new(dep, s.site, val.as_ref()));
+        let mut w = CameraWorker::new(&s.id, det, ppe, Scene::new(s.camera.clone(), s.zones), rules,
+                                      WorkerCfg { tiles, snapshot_every: 2, auto_height_boxes: if s.auto_height { 12 } else { 0 }, reference_dir: Some(sd.join("reference")), ..Default::default() });
+        if let Some(l) = &s.lens {
+            let fc = vg360_infer::fisheye::FisheyeCam::from_pose(vg360_vision::lens::Fisheye { fx: l.fx, fy: l.fy, cx: l.cx, cy: l.cy, k: l.k }, &s.camera);
+            let views = l.views.as_ref().map(|v| v.iter().map(|p| (p[0], p[1])).collect());
+            w = w.with_fisheye(vg360_pipeline::FisheyeRig::new(fc, s.camera.yaw_deg, s.camera.pitch_deg, views, (960, 540)));
+        }
+        if let Some(v) = Vesdb::from_env() { w = w.with_evidence(Arc::new(v), prov); }
+        let sig = live2.signals.clone();
+        let rereference = std::env::var(format!("VG360_CAM_{}_REREFERENCE", s.id.replace('-', "_"))).is_ok_and(|v| v == "1");
+        let policy = RefPolicy { capture_s: REF_CAPTURE_S, dir: Some(sd.join("reference")), rereference, ..Default::default() };
+        let rx = vg360_pipeline::spawn_stream_ref(w, s.url, s.size.0, s.size.1, fps, policy, move |_| sig.read().unwrap().clone());
+        for r in rx {
+            if !current() { return; } // replaced (new twin applied) or removed: dropping rx stops the pipeline thread
+            let r = match r {
+                Ok(r) => r,
+                // non-fatal (stalled stream, unusable reference): show it and keep going
+                Err(e) => { fail(e); continue; }
+            };
+            for a in &r.alerts {
+                if let (Some(id), Some(jpg)) = (&a.incident, &a.snapshot) {
+                    let dir = sd.join("evidence");
+                    let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(format!("{id}.jpg")), jpg));
+                }
+                let j = alert_json(&r, a);
+                { let mut al = live2.alerts.write().unwrap(); al.push_front(j.clone()); al.truncate(200); }
+                let _ = live2.tx.send(("alert".into(), j.to_string()));
+            }
+            let push = {
+                let mut cams = live2.cams.write().unwrap();
+                let Some(c) = cams.get_mut(&s.id).filter(|c| c.generation == generation) else { return };
+                c.frames += 1;
+                c.fps = c.frames as f64 / c.started.elapsed().as_secs_f64().max(1e-3);
+                c.last_frame_at = Some(Instant::now());
+                let recovered = c.error.take().is_some();
+                let sum = summarise(&r);
+                if let Some(g) = guard_event(&s.id, &sum, &mut c.guard_key) { let _ = live2.tx.send(("guard".into(), g.to_string())); }
+                if recovered { let _ = live2.tx.send(("camera-ok".into(), json!({ "camera": s.id }).to_string())); }
+                c.summary = Some(sum);
+                if let Some(j) = r.jpeg.clone() { c.jpeg = Some(Arc::new(j)); }
+                let due = c.last_push.is_none_or(|t| t.elapsed().as_millis() >= 250);
+                if due { c.last_push = Some(Instant::now()); }
+                due.then(|| json!({ "camera": s.id, "fps": c.fps, "frames": c.frames, "error": c.error, "latest": c.summary }).to_string())
+            };
+            if let Some(p) = push { let _ = live2.tx.send(("frame".into(), p)); }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -404,6 +442,37 @@ mod tests {
         assert_eq!(w(Status::Ok, a, None, None, Some("estimating"), None, None).1, "Estimating mount height — rules off");
         assert_eq!(w(Status::Ok, a, None, None, Some("failed"), None, None).0, "alarm");
     }
+    fn test_live() -> Arc<Live> {
+        let (tx, _) = broadcast::channel(16);
+        let ctx = Ctx { root: format!("{}/../..", env!("CARGO_MANIFEST_DIR")), deployed_json: String::new(), validation: None,
+                        state_dir: std::env::temp_dir(), tiles: 1, fps: 1.0 };
+        Arc::new(Live { cams: RwLock::new(BTreeMap::new()), alerts: RwLock::new(VecDeque::new()),
+                        signals: Arc::new(RwLock::new(Signals::default())), tx, ctx })
+    }
+    fn entry(generation: u64, from_twin: bool) -> CamLive {
+        CamLive { label: String::new(), source: "file".into(), summary: None, jpeg: None, frames: 0, fps: 0.0, error: None, size: (64, 64),
+                  fisheye: false, last_push: None, last_frame_at: None, guard_key: None, started: Instant::now(), generation, from_twin }
+    }
+
+    #[test]
+    fn reload_twin_replaces_only_twin_cameras() {
+        let live = test_live();
+        let mut rx = live.tx.subscribe();
+        live.cams.write().unwrap().insert("CAM-OLD".into(), entry(1, true));
+        live.cams.write().unwrap().insert("DEMO".into(), entry(2, false));
+        // a twin with one camera and no VG360_CAM_<ID>_URL for it: nothing new starts
+        let twin_json: Value = serde_json::from_str(&std::fs::read_to_string(format!("{}/testdata/twin/rig_twin.json", live.ctx.root)).unwrap()).unwrap();
+        let twin = crate::state::TwinState::from_json(twin_json, "t".into(), "test".into()).unwrap();
+        assert!(twin.cameras.iter().all(|c| std::env::var(format!("VG360_CAM_{}_URL", c.id.replace('-', "_"))).is_err()));
+        let ids = live.reload_twin(&twin);
+        assert!(ids.is_empty());
+        let cams = live.cams.read().unwrap();
+        assert!(!cams.contains_key("CAM-OLD"), "the old twin camera's worker is stopped (its entry is gone)");
+        assert_eq!(cams.get("DEMO").map(|c| c.generation), Some(2), "DEMO / LIVE are not restarted");
+        let (ev, _) = rx.try_recv().expect("cameras-changed sent");
+        assert_eq!(ev, "cameras-changed");
+    }
+
     #[test]
     fn guard_event_only_on_change() {
         let s = json!({ "status": "Ok", "mode": "Aligned", "status_label": "POSITION CORRECT", "guidance": [], "warning": { "level": "ok", "text": "Position correct" } });

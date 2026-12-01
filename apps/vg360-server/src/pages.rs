@@ -66,6 +66,8 @@ pub struct CamView {
     pub auto_height: Option<String>,
     pub pending: Option<String>,
     pub error: Option<String>,
+    /// why the rules are not being evaluated on this camera right now (None: they run)
+    pub rules_off: Option<String>,
     pub sub: String,
 }
 
@@ -98,6 +100,7 @@ impl CamView {
             height_m: Some(c.height_m), pitch_deg: Some(c.pitch_deg), hfov_deg: Some(c.hfov_deg), fisheye,
             method: c.calib_method.into(), rms_m: Some(c.calib_rms_m), rules: c.rules.iter().map(|r| r.to_string()).collect(),
             auto_height: None, pending: None, error: None,
+            rules_off: (c.mode == vg360_pipeline::Mode::Paused).then(|| "analytics paused".to_string()),
             sub: format!("{:.0} fps · {:.0} ms/frame · h {:.0} m · pitch {:.0}°", c.fps, c.infer_ms, c.height_m, c.pitch_deg),
         }
     }
@@ -139,7 +142,14 @@ impl CamView {
         let pending = l["pending"].as_object().map(|p| format!("{} for {:.1} s", p.get("status").and_then(|s| s.as_str()).unwrap_or("?"),
                                                             p.get("elapsed_s").and_then(|s| s.as_f64()).unwrap_or(0.0)));
         let height_m = num(l, "height_m");
+        // the worker reports whether rules ran on its last frame; a camera with no signal, a stalled
+        // stream or no frame yet runs nothing at all, whatever its last frame said
+        let rules_off = if error.is_some() { Some("no signal".to_string()) }
+            else if c["stale_s"].as_f64().is_some_and(|s| s > crate::live::STALE_S) { Some("stream stalled".to_string()) }
+            else if status.is_empty() { Some("starting".to_string()) }
+            else { l["rules_off"].as_str().map(str::to_string) };
         CamView {
+            rules_off,
             name: c["label"].as_str().unwrap_or("").to_string(), is_sample: false, status_label, tone, alarm, mode,
             pose, inliers: l["inliers"].as_i64(), guidance, warning_level: level, warning_text: l["warning"]["text"].as_str().unwrap_or("").to_string(),
             ref_quad, w: c["w"].as_f64().filter(|w| *w > 0.0).unwrap_or(1280.0), h: c["h"].as_f64().filter(|h| *h > 0.0).unwrap_or(720.0),
@@ -221,6 +231,25 @@ mod tests {
         let s = CamView::from_live(&json!({"id":"X","latest":{"smoothed_pose":{"dx":0.1},"ref_box":[[1,2]]}}));
         assert_eq!(s.pose.unwrap().dx, 0.1);
         assert!(s.ref_quad.is_none());
+    }
+
+    #[test]
+    fn rules_off_follows_the_worker_and_the_stream() {
+        let cam = |extra: serde_json::Value, latest: serde_json::Value| {
+            let mut c = json!({"id":"X","latest":latest});
+            for (k, v) in extra.as_object().unwrap() { c[k] = v.clone(); }
+            CamView::from_live(&c).rules_off
+        };
+        let ok = json!({"status":"Ok","mode":"Aligned","rules_off":null});
+        assert_eq!(cam(json!({}), ok.clone()), None);
+        // Aligned and status Ok, but the worker evaluated no rule (the page used to say "armed" here)
+        assert_eq!(cam(json!({}), json!({"status":"Ok","mode":"Aligned","rules_off":"estimating mount height"})).as_deref(), Some("estimating mount height"));
+        assert_eq!(cam(json!({}), json!({"status":"Ok","mode":"Aligned","rules_off":"analytics suspended: lens blocked"})).as_deref(),
+                   Some("analytics suspended: lens blocked"));
+        // the last frame said the rules ran, but the stream has since stalled or failed
+        assert_eq!(cam(json!({"stale_s": 9.0}), ok.clone()).as_deref(), Some("stream stalled"));
+        assert_eq!(cam(json!({"error": "end of stream"}), ok).as_deref(), Some("no signal"));
+        assert_eq!(cam(json!({}), json!({})).as_deref(), Some("starting"));
     }
 }
 
@@ -398,6 +427,7 @@ pub async fn camera(cx: &Cx) -> Result<impl View> {
                     <h3>"Ground calibration"</h3>
                     <dl>
                         <dt>"analytics"</dt><dd>(if paused { "paused" } else if compensated { "running · shift-compensated" } else { "running" })</dd>
+                        <dt>"rules"</dt><dd>(v.rules_off.as_ref().map_or("evaluated".to_string(), |w| format!("off · {w}")))</dd>
                         <dt>"method"</dt><dd>(v.method.clone())</dd>
                         <dt>"mount height"</dt><dd>(v.height_m.map_or("not set".to_string(), |h| format!("{h:.1} m")))</dd>
                         if let Some(a) = &v.auto_height { <dt>"auto-height"</dt><dd>(a.clone())</dd> }
@@ -412,14 +442,15 @@ pub async fn camera(cx: &Cx) -> Result<impl View> {
                 </section>
                 <section class="card">
                     <h3>"Rules on this camera"</h3>
+                    if let Some(w) = &v.rules_off { <p class="note">"No rule is being evaluated: " (w.clone())</p> }
                     <ul class="rl">
                         for (rid, r) in cam_rules {
-                            let pass = r.armed && !paused;
+                            let pass = r.armed && v.rules_off.is_none();
                             <li>
                                 <span class="chip">(rid)</span>
                                 <span>(r.alert.clone())</span>
                                 <span class=(class!("pill", "ok" if pass, "warn" if !pass))>
-                                    if paused { "paused" } else if !r.armed { "shadow" } else if compensated { "armed · compensated" } else { "armed" }
+                                    if paused { "paused" } else if v.rules_off.is_some() { "off" } else if !r.armed { "shadow" } else if compensated { "armed · compensated" } else { "armed" }
                                 </span>
                             </li>
                         }

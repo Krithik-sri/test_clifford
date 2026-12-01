@@ -116,6 +116,8 @@
   es.addEventListener("alert", (e) => alert(JSON.parse(e.data)));
   es.addEventListener("camera-error", (e) => error(JSON.parse(e.data)));
   es.addEventListener("guard", (e) => onGuard(JSON.parse(e.data)));
+  // a new Rig Twin restarted the twin cameras: the tiles are server-rendered, so redraw the page
+  es.addEventListener("cameras-changed", () => location.reload());
   es.onerror = () => { if (st) { st.textContent = "reconnecting…"; st.className = "pill warn"; } };
 
   const form = document.getElementById("signals");
